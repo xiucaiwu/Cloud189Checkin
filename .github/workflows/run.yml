@@ -7,20 +7,23 @@ on:
     types: started
   workflow_dispatch:
   schedule:
-    - cron: 35 2 * * *
+    - cron: 35 23 * * *
+
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
     environment: user
+    env:
+      SENDKEY: ${{ secrets.SENDKEY }}
     steps:
       - name: 🔀 random delay 0-300 seconds
         run: sleep $((RANDOM % 301))
 
       - name: 🔌 Check out code
-        uses: actions/checkout@main
+        uses: actions/checkout@v4
 
       - name: 🔨 Setup Node.js environment
-        uses: actions/setup-node@main
+        uses: actions/setup-node@v4
         with:
           node-version: 18
           cache: npm
@@ -29,7 +32,7 @@ jobs:
         if: vars.debug == '1'
         run: |
           echo "CLOUD189_VERBOSE=1" >> $GITHUB_ENV
-      
+
       - name: 📹 Restore cached Cookie
         id: cache-cookie-restore
         uses: actions/cache/restore@v4
@@ -69,16 +72,6 @@ jobs:
           path: .token
           key: cloud189-token-${{ env.TOKEN_HASH }}
 
-      - name: 🚗 Keep Running
-        if: github.event_name == 'schedule'
-        run: |
-          git config --local user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
-          git config --local user.name "${{ github.actor }}"
-          git remote set-url origin https://${{ github.actor }}:${{ github.token }}@github.com/${{ github.repository }}
-          git pull --rebase --autostash
-          git commit --allow-empty -m "Keep Running..."
-          git push
-
       - name: 🎉 Delete old workflow run
         uses: Mattraks/delete-workflow-runs@main
         with:
@@ -86,3 +79,39 @@ jobs:
           repository: ${{ github.repository }}
           retain_days: 0
           keep_minimum_runs: 50
+
+      - name: 🚨 Notify on failure
+        if: failure() && env.SENDKEY != ''
+        run: |
+          curl -sS -X POST "https://sctapi.ftqq.com/${SENDKEY}.send" \
+            --data-urlencode "title=⚠️ 天翼云盘签到失败" \
+            --data-urlencode "desp=运行地址：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+  # GitHub 会在「公开仓库 60 天无 commit」后自动禁用 schedule 工作流。
+  # 独立 job + always()：即使上面的签到失败/超时，也照常评估保活。
+  # 仅在距上次 commit >= 50 天时才打空提交，把 60 天计时器清零；
+  # 不每天打提交，避免被判定为刻意规避 inactivity 规则。
+  keepalive:
+    needs: build-and-deploy
+    if: always() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 🔌 Check out default branch
+        uses: actions/checkout@v4
+
+      - name: 💓 Heartbeat commit if idle >= 50 days
+        run: |
+          LAST=$(git log -1 --format=%ct)
+          NOW=$(date +%s)
+          DAYS=$(( (NOW - LAST) / 86400 ))
+          echo "Days since last commit: ${DAYS}"
+          if [ "${DAYS}" -lt 50 ]; then
+            echo "Recent activity detected; skip keepalive commit."
+            exit 0
+          fi
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git commit --allow-empty -m "chore: keepalive [skip ci]"
+          git push
